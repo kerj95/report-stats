@@ -1,0 +1,11 @@
+.git
+.gitignore
+__pycache__
+*.py[cod]
+.venv
+Dockerfile*
+.dockerignore
+.tasks
+AGENTS.md
+TASK_*.md
+verify_repo.sh

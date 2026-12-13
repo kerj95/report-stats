@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+Dockerfile.dev*
+.tasks/
+AGENTS.md
+TASK_*.md
+verify_repo.sh
+test_fixtures_stage1/
+setup_stage1_tests.sh
+assign.md
