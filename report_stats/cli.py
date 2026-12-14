@@ -5,6 +5,7 @@ from pathlib import Path
 
 from report_stats.evaluator import evaluate_spec
 from report_stats.formatter import format_stderr, format_stdout
+from report_stats.resolver import resolve_sessions
 from report_stats.scanner import scan_reports
 from report_stats.spec_parser import SpecError, parse_spec_file
 
@@ -31,13 +32,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     scan_result = scan_reports(root_path)
-    evaluated_sections = evaluate_spec(spec, scan_result.valid_reports)
+    resolution = resolve_sessions(scan_result)
+    evaluated_sections = evaluate_spec(spec, resolution.valid_reports)
 
     stdout_text = format_stdout(evaluated_sections)
-    stderr_text = format_stderr(scan_result.broken_reports)
+    stderr_text = format_stderr(resolution.broken_reports)
 
     if stdout_text:
         sys.stdout.write(stdout_text)
     sys.stderr.write(stderr_text)
 
-    return 1 if scan_result.broken_reports else 0
+    return 1 if resolution.broken_reports else 0

@@ -18,7 +18,7 @@ class Operand:
     """Имя величины из отчёта (например, 'own_total', 'duration_s')."""
 
     char: str | None = None
-    """Имя другой характеристики из текущей секции (используется на Этапе 2)."""
+    """Имя другой характеристики из текущей секции."""
 
 
 @dataclass(frozen=True)
@@ -38,7 +38,7 @@ class CharacteristicExpr:
     """Операнд-знаменатель для операции 'ratio'."""
 
     name: str | None = None
-    """Имя целевой характеристики для операции 'char' (Этап 2)."""
+    """Имя целевой характеристики для операции 'char'."""
 
 
 @dataclass(frozen=True)
@@ -60,7 +60,7 @@ class SectionSpec:
     """Заголовок раздела, выводимый в квадратных скобках [<name>]."""
 
     group_by: GroupByField
-    """Признак группировки отчётов ('place', 'executor', а на Этапе 2 — 'week', 'root_place', 'root_week')."""
+    """Признак группировки отчётов: место, исполнитель или неделя сессии."""
 
     where: WhereClause | None
     """Фильтр отчётов перед группировкой; None означает отсутствие фильтрации."""
@@ -120,7 +120,10 @@ class ReportRecord:
     base: str | None = None
     """Относительный путь к базовому отчёту сессии из meta.json (если задан)."""
 
-    # --- Поля Этапа 2 (вычисляются в resolver.py, на Этапе 1 остаются None) ---
+    base_target: Path | None = None
+    """Канонический путь каталога базового отчёта, вычисленный сканером (если base разрешён)."""
+
+    # --- Цепочные поля сессии (вычисляются в resolver.py) ---
 
     total: int | None = None
     """Кумулятивный total по всей цепочке сессии от корневого отчёта до текущего."""
@@ -132,7 +135,7 @@ class ReportRecord:
     """Длина цепочки сессии (количество отчётов от корня до текущего включительно)."""
 
     share: Decimal | None = None
-    """Доля own_total / total (None, если total == 0, при выводе заменяется на '-')."""
+    """Доля own_total / total как точное Decimal (None, если total == 0); округление — только при печати."""
 
     week: str | None = None
     """ISO-неделя собственного created_at в формате YYYY-Www (UTC)."""
@@ -167,3 +170,17 @@ class ScanResult:
 
     broken_reports: list[BrokenReport] = field(default_factory=list)
     """Список отчётов, отбракованных с диагностическим кодом."""
+
+    report_index: dict[Path, ReportRecord | BrokenReport] = field(default_factory=dict)
+    """Индекс всех обнаруженных каталогов отчётов по каноническому пути (для resolver)."""
+
+
+@dataclass
+class ResolutionResult:
+    """Результат разрешения сессий `base`: итоговые валидные и битые отчёты."""
+
+    valid_reports: list[ReportRecord] = field(default_factory=list)
+    """Отчёты, прошедшие и структурные проверки, и проверки цепочки сессии."""
+
+    broken_reports: list[BrokenReport] = field(default_factory=list)
+    """Все битые отчёты: структурные дефекты плюс дефекты сессий (`bad-base` и др.)."""

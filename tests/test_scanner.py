@@ -71,6 +71,10 @@ class TestScannerStage1(unittest.TestCase):
         (self.root / "not-a-date").mkdir()
         (self.root / "2025-01-15" / "msk" / "not_an_int").mkdir()
         (self.root / "2025-01-15" / "msk" / "²").mkdir()
+        # Не целые имена: пробел, разделитель разрядов, не-ASCII цифры
+        (self.root / "2025-01-15" / "msk" / " 5").mkdir()
+        (self.root / "2025-01-15" / "msk" / "1_0").mkdir()
+        (self.root / "2025-01-15" / "msk" / "١٢").mkdir()
 
         res = scan_reports(self.root)
         self.assertEqual(res.broken_reports, [])
@@ -85,6 +89,16 @@ class TestScannerStage1(unittest.TestCase):
         self.assertEqual(rep.duration_s, 120)
         self.assertEqual(rep.records_files, 2)
         self.assertEqual(rep.size_sum, 35)
+
+    def test_signed_executor_directory_is_scanned(self) -> None:
+        # Идентификатор исполнителя — целое число, поэтому знак допустим
+        self._create_report("2025-01-15/msk/-5/neg", total="20")
+        self._create_report("2025-01-15/msk/+5/pos", total="30")
+
+        res = scan_reports(self.root)
+        self.assertEqual(res.broken_reports, [])
+        executors = sorted((r.executor, r.own_total) for r in res.valid_reports)
+        self.assertEqual(executors, [(-5, 20), (5, 30)])
 
     def test_missing_structure_and_extra_entry(self) -> None:
         # 1. missing-structure (нет records/)
@@ -122,6 +136,30 @@ class TestScannerStage1(unittest.TestCase):
         self.assertEqual(len(result.valid_reports), 1)
         self.assertEqual(result.valid_reports[0].own_total, 10)
         self.assertEqual(result.valid_reports[0].own_count, 2)
+
+    def test_numbers_links_are_checked_regardless_of_name(self) -> None:
+        # Ссылка с не-total/count именем наружу — outside-root (приоритет 7)
+        r_out = self._create_report("2025-01-15/msk/1/r_num_outside")
+        os.symlink("../../../../../../outside.txt", r_out / "numbers" / "sidecar.txt")
+
+        # Битая ссылка с таким же именем — unresolved-link (приоритет 8)
+        r_dangling = self._create_report("2025-01-15/msk/1/r_num_dangling")
+        os.symlink("missing.txt", r_dangling / "numbers" / "sidecar.txt")
+
+        # Битая ссылка-сосед не перекрывает bad-number (приоритет 4)
+        r_prio = self._create_report("2025-01-15/msk/1/r_num_prio", total="12.5")
+        os.symlink("missing.txt", r_prio / "numbers" / "sidecar.txt")
+
+        # Валидная ссылка с посторонним именем не делает отчёт битым
+        r_ok = self._create_report("2025-01-15/msk/1/r_num_ok")
+        os.symlink(str(r_ok / "numbers" / "total.txt"), r_ok / "numbers" / "copy.txt")
+
+        result = scan_reports(self.root)
+        by_path = {b.rel_path: b.code for b in result.broken_reports}
+        self.assertEqual(by_path["2025-01-15/msk/1/r_num_outside"], "outside-root")
+        self.assertEqual(by_path["2025-01-15/msk/1/r_num_dangling"], "unresolved-link")
+        self.assertEqual(by_path["2025-01-15/msk/1/r_num_prio"], "bad-number")
+        self.assertEqual([r.rel_path for r in result.valid_reports], ["2025-01-15/msk/1/r_num_ok"])
 
     def test_bad_json_bad_number_bad_meta(self) -> None:
         # bad-json в records
@@ -194,9 +232,9 @@ class TestScannerStage1(unittest.TestCase):
             "2025-01-15/msk/1/r_bad_rec1",
             records={"a.json": {"size": "100", "code": "OK"}},
         )
-        # не-.json файл в records/
+        # *.json, который не является файлом
         r2 = self._create_report("2025-01-15/msk/1/r_bad_rec2")
-        (r2 / "records" / "notes.txt").write_text("hello", encoding="utf-8")
+        (r2 / "records" / "nested.json").mkdir()
 
         res = scan_reports(self.root)
         by_path = {b.rel_path: b.code for b in res.broken_reports}
@@ -261,8 +299,40 @@ class TestScannerStage1(unittest.TestCase):
         self.assertEqual(len(result.broken_reports), 1)
         self.assertEqual(result.broken_reports[0].code, "missing-structure")
 
-    def test_bad_record_precedes_link_errors_for_non_json_entries(self) -> None:
-        report = self._create_report("2025-01-15/msk/1/r_non_json_links")
+    def test_non_json_entries_are_ignored_but_their_links_are_checked(self) -> None:
+        # 1. Не-.json файл записью не является: отчёт валиден, файл не учитывается
+        r_ok = self._create_report(
+            "2025-01-15/msk/1/r_notes",
+            records={"a.json": {"size": 10, "code": "A"}},
+        )
+        (r_ok / "records" / "notes.txt").write_text("hello", encoding="utf-8")
+
+        # 2. Ссылка с не-.json именем наружу — outside-root (приоритет 7)
+        r_out = self._create_report("2025-01-15/msk/1/r_txt_outside")
+        os.symlink("../../../../../../outside.txt", r_out / "records" / "outside.txt")
+
+        # 3. Битая ссылка с не-.json именем — unresolved-link (приоритет 8)
+        r_dangling = self._create_report("2025-01-15/msk/1/r_txt_dangling")
+        os.symlink("missing.txt", r_dangling / "records" / "dangling.txt")
+
+        res = scan_reports(self.root)
+        by_path = {b.rel_path: b.code for b in res.broken_reports}
+        self.assertEqual(
+            sorted(by_path),
+            ["2025-01-15/msk/1/r_txt_dangling", "2025-01-15/msk/1/r_txt_outside"],
+        )
+        self.assertEqual(by_path["2025-01-15/msk/1/r_txt_outside"], "outside-root")
+        self.assertEqual(by_path["2025-01-15/msk/1/r_txt_dangling"], "unresolved-link")
+
+        self.assertEqual([r.rel_path for r in res.valid_reports], ["2025-01-15/msk/1/r_notes"])
+        valid = res.valid_reports[0]
+        self.assertEqual(valid.records_files, 1)
+        self.assertEqual(valid.size_sum, 10)
+
+    def test_bad_record_precedes_link_errors(self) -> None:
+        # bad-record (приоритет 6) важнее outside-root/unresolved-link (7-8)
+        report = self._create_report("2025-01-15/msk/1/r_prio")
+        (report / "records" / "nested.json").mkdir()
         os.symlink("../../../../../../outside.txt", report / "records" / "outside.txt")
         os.symlink("missing.txt", report / "records" / "dangling.txt")
 

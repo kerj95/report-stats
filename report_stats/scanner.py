@@ -112,6 +112,39 @@ def _check_link_safety(entry_path: Path, root_resolved: Path) -> tuple[str, str]
     return None
 
 
+def _check_base_target(
+    report_dir: Path, base_value: str, root_resolved: Path
+) -> tuple[tuple[str, str] | None, Path | None]:
+    """
+    Проверяет путь `base` из meta.json (проверки 7 и 8 таблицы диагностики).
+    Возвращает пару (ошибка | None, канонический путь цели | None).
+    """
+    candidate = Path(os.path.normpath(report_dir / base_value))
+    if not _is_within_root(candidate, root_resolved):
+        return ("outside-root", f"base '{base_value}' выводит за пределы корня"), None
+
+    try:
+        resolved_loose = candidate.resolve(strict=False)
+    except RuntimeError:
+        return ("unresolved-link", f"цикл символических ссылок в base '{base_value}'"), None
+    except OSError as exc:
+        return ("unresolved-link", f"не удалось разрешить base '{base_value}': {exc}"), None
+
+    if not _is_within_root(resolved_loose, root_resolved):
+        return ("outside-root", f"base '{base_value}' выводит за пределы корня"), None
+
+    try:
+        target = candidate.resolve(strict=True)
+    except FileNotFoundError:
+        return ("unresolved-link", f"цель base '{base_value}' не существует"), None
+    except RuntimeError:
+        return ("unresolved-link", f"цикл символических ссылок в base '{base_value}'"), None
+    except OSError as exc:
+        return ("unresolved-link", f"ошибка доступа к base '{base_value}': {exc}"), None
+
+    return None, target
+
+
 def _parse_int_file(file_path: Path) -> int | None:
     """Читает файл и проверяет, что в нём записано ровно одно целое число."""
     try:
@@ -225,14 +258,16 @@ def _inspect_report(
     number_files_ok = True
 
     try:
-        num_entries = list(numbers_dir.iterdir())
         num_by_name: dict[str, Path] = {}
-        for entry in num_entries:
-            if entry.name in {"total.txt", "count.txt"}:
-                num_by_name[entry.name] = entry
+        for entry in sorted(numbers_dir.iterdir(), key=lambda item: item.name):
+            # Как и в records/, ссылку проверяем у любого элемента numbers/:
+            # ТЗ говорит о ссылке в numbers/ вообще, независимо от имени файла.
+            if entry.is_symlink():
                 err = _check_link_safety(entry, root_resolved)
                 if err is not None:
                     record_link_error(err)
+            if entry.name in {"total.txt", "count.txt"}:
+                num_by_name[entry.name] = entry
     except OSError:
         number_files_ok = False
         num_by_name = {}
@@ -241,26 +276,25 @@ def _inspect_report(
     count_file = num_by_name.get("count.txt", numbers_dir / "count.txt")
 
     record_files: list[Path] = []
-    records_extra_non_json = False
+    records_json_not_file = False
     try:
-        raw_entries = list(records_dir.iterdir())
-        for entry in raw_entries:
+        for entry in sorted(records_dir.iterdir(), key=lambda item: item.name):
+            # Любой элемент records/ может оказаться ссылкой: ТЗ требует проверять
+            # выход за корень и разрешимость для ссылок в records/ вообще,
+            # не ограничиваясь именами *.json.
+            if entry.is_symlink():
+                err = _check_link_safety(entry, root_resolved)
+                if err is not None:
+                    record_link_error(err)
+                    continue
             if entry.suffix != ".json":
-                records_extra_non_json = True
-        for entry in sorted(
-            (entry for entry in raw_entries if entry.suffix == ".json"),
-            key=lambda item: item.name,
-        ):
-            err = _check_link_safety(entry, root_resolved)
-            if err is not None:
-                record_link_error(err)
-                continue
+                continue  # записью является только *.json
             if not entry.is_file():
-                records_extra_non_json = True
+                records_json_not_file = True
                 continue
             record_files.append(entry)
     except OSError:
-        records_extra_non_json = True
+        records_json_not_file = True
 
     # --- Проверка 3: bad-json ---
     meta_raw: Any = None
@@ -334,12 +368,22 @@ def _inspect_report(
         if meta_err is not None:
             return BrokenReport(code="bad-meta", rel_path=rel_path, reason=meta_err)
 
+    # --- Проверки 7 и 8 для поля base (откладываются до общего этапа проверки ссылок) ---
+    base_value: str | None = None
+    base_target: Path | None = None
+    if meta_valid is not None and isinstance(meta_valid.get("base"), str):
+        base_value = meta_valid["base"]
+        assert isinstance(base_value, str)
+        base_err, base_target = _check_base_target(report_dir, base_value, root_resolved)
+        if base_err is not None:
+            record_link_error(base_err)
+
     # --- Проверка 6: bad-record ---
-    if records_extra_non_json:
+    if records_json_not_file:
         return BrokenReport(
             code="bad-record",
             rel_path=rel_path,
-            reason="в records/ присутствуют не-.json файлы или подкаталоги",
+            reason="в records/ присутствует *.json, не являющийся файлом",
         )
 
     validated_records: list[tuple[Path, int]] = []
@@ -378,7 +422,6 @@ def _inspect_report(
             unique_files_count += 1
             unique_size_sum += rec_size
 
-    base_val = meta_valid.get("base")
     return ReportRecord(
         rel_path=rel_path,
         abs_path=report_dir,
@@ -392,7 +435,8 @@ def _inspect_report(
         records_files=unique_files_count,
         size_sum=unique_size_sum,
         created_at=meta_valid["created_at"],
-        base=base_val if isinstance(base_val, str) else None,
+        base=base_value,
+        base_target=base_target,
     )
 
 
@@ -405,11 +449,13 @@ def scan_reports(root_path: str | Path) -> ScanResult:
     if not root.exists() or not root.is_dir():
         raise FileNotFoundError(f"Каталог отчётов не найден: {root}")
 
+    # Все проверки путей выполняются по абсолютному каноническому корню,
+    # чтобы относительный аргумент <path> не давал ложных outside-root.
     root_resolved = root.resolve()
     result = ScanResult()
 
     # Уровень 1: <дата YYYY-MM-DD>
-    for date_entry in sorted(root.iterdir(), key=lambda p: p.name):
+    for date_entry in sorted(root_resolved.iterdir(), key=lambda p: p.name):
         if date_entry.name.startswith(".") or not date_entry.is_dir():
             continue
         if not _is_valid_date_dir(date_entry.name):
@@ -424,11 +470,12 @@ def scan_reports(root_path: str | Path) -> ScanResult:
             for exec_entry in sorted(place_entry.iterdir(), key=lambda p: p.name):
                 if exec_entry.name.startswith(".") or not exec_entry.is_dir():
                     continue
-                if not exec_entry.name.isdecimal():
+                if not re.fullmatch(r"[+-]?[0-9]+", exec_entry.name):
                     continue
                 try:
                     executor_id = int(exec_entry.name)
                 except ValueError:
+                    # страховка от лимита Python на длину десятичной строки в int()
                     continue
 
                 # Уровень 4: <отчёт str>
@@ -453,5 +500,6 @@ def scan_reports(root_path: str | Path) -> ScanResult:
                         result.valid_reports.append(outcome)
                     else:
                         result.broken_reports.append(outcome)
+                    result.report_index[report_entry.resolve()] = outcome
 
     return result

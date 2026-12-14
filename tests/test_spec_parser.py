@@ -297,53 +297,294 @@ class TestSpecParserStage1(unittest.TestCase):
                 }
             )
 
-    def test_stage2_features_rejected_in_stage1(self) -> None:
-        # group_by = week (Этап 2)
+    def test_stage2_features_are_accepted(self) -> None:
+        # group_by = week
+        spec = self._write_json_and_parse(
+            {
+                "sections": [
+                    {
+                        "name": "s1",
+                        "group_by": "week",
+                        "where": None,
+                        "characteristics": {"c": {"op": "count"}},
+                    }
+                ]
+            }
+        )
+        self.assertEqual(spec.sections[0].group_by, "week")
+
+        # Поле total в sum и цепочные величины в where
+        spec = self._write_json_and_parse(
+            {
+                "sections": [
+                    {
+                        "name": "s1",
+                        "group_by": "place",
+                        "where": {"field": "chain_depth", "gt": 1},
+                        "characteristics": {
+                            "s": {"op": "sum", "of": {"report": "total"}},
+                            "d": {"op": "max", "of": {"report": "chain_depth"}},
+                        },
+                    }
+                ]
+            }
+        )
+        self.assertEqual(spec.sections[0].where.field, "chain_depth")  # type: ignore[union-attr]
+
+        # Операция char и ratio по характеристикам
+        spec = self._write_json_and_parse(
+            {
+                "sections": [
+                    {
+                        "name": "s1",
+                        "group_by": "place",
+                        "where": None,
+                        "characteristics": {
+                            "c": {"op": "count"},
+                            "alias": {"op": "char", "name": "c"},
+                            "ratio": {
+                                "op": "ratio",
+                                "num": {"char": "c"},
+                                "den": {"report": "count"},
+                            },
+                        },
+                    }
+                ]
+            }
+        )
+        characteristics = spec.sections[0].characteristics
+        self.assertEqual(characteristics["alias"].op, "char")
+        self.assertEqual(characteristics["alias"].name, "c")
+        self.assertEqual(characteristics["ratio"].num, Operand(char="c"))  # type: ignore[union-attr]
+        self.assertEqual(characteristics["ratio"].den, Operand(report="count"))  # type: ignore[union-attr]
+
+
+class TestSpecParserStage2(unittest.TestCase):
+    def _write_and_parse(self, content: str):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            spec_file = Path(tmpdir) / "spec.json"
+            spec_file.write_text(content, encoding="utf-8")
+            return parse_spec_file(spec_file)
+
+    def _write_json_and_parse(self, payload: object):
+        return self._write_and_parse(json.dumps(payload))
+
+    def _section(self, characteristics: dict, *, where=None, group_by: str = "place") -> dict:
+        return {
+            "name": "s",
+            "group_by": group_by,
+            "where": where,
+            "characteristics": characteristics,
+        }
+
+    def test_assignment_example_spec_is_accepted(self) -> None:
+        payload = {
+            "sections": [
+                {
+                    "name": "by places",
+                    "group_by": "place",
+                    "where": None,
+                    "characteristics": {
+                        "reports": {"op": "count"},
+                        "total": {"op": "sum", "of": {"report": "total"}},
+                        "avg": {
+                            "op": "ratio",
+                            "num": {"report": "total"},
+                            "den": {"report": "count"},
+                        },
+                        "p90_depth": {"op": "p90", "of": {"report": "chain_depth"}},
+                        "half_avg": {
+                            "op": "ratio",
+                            "num": {"char": "avg"},
+                            "den": {"char": "reports"},
+                        },
+                    },
+                },
+                {
+                    "name": "long",
+                    "group_by": "root_week",
+                    "where": {"field": "chain_depth", "gt": 1},
+                    "characteristics": {
+                        "reports": {"op": "count"},
+                        "slowest": {"op": "max", "of": {"report": "duration_s"}},
+                    },
+                },
+            ]
+        }
+
+        spec = self._write_json_and_parse(payload)
+        self.assertEqual([section.name for section in spec.sections], ["by places", "long"])
+        self.assertEqual(spec.sections[0].group_by, "place")
+        self.assertEqual(spec.sections[1].group_by, "root_week")
+        self.assertEqual(
+            list(spec.sections[0].characteristics),
+            ["reports", "total", "avg", "p90_depth", "half_avg"],
+        )
+
+    def test_unknown_characteristic_reference_is_rejected(self) -> None:
+        with self.assertRaises(SpecError):
+            self._write_json_and_parse(
+                {"sections": [self._section({"alias": {"op": "char", "name": "missing"}})]}
+            )
+
         with self.assertRaises(SpecError):
             self._write_json_and_parse(
                 {
                     "sections": [
-                        {
-                            "name": "s1",
-                            "group_by": "week",
-                            "where": None,
-                            "characteristics": {"c": {"op": "count"}},
-                        }
+                        self._section(
+                            {
+                                "a": {"op": "count"},
+                                "r": {
+                                    "op": "ratio",
+                                    "num": {"char": "a"},
+                                    "den": {"char": "missing"},
+                                },
+                            }
+                        )
                     ]
                 }
             )
 
-        # Поле total (Этап 2) в sum
+    def test_characteristic_cycle_is_rejected(self) -> None:
         with self.assertRaises(SpecError):
             self._write_json_and_parse(
                 {
                     "sections": [
-                        {
-                            "name": "s1",
-                            "group_by": "place",
-                            "where": None,
-                            "characteristics": {
-                                "s": {"op": "sum", "of": {"report": "total"}}
-                            },
-                        }
+                        self._section(
+                            {
+                                "a": {"op": "char", "name": "b"},
+                                "b": {"op": "char", "name": "a"},
+                            }
+                        )
                     ]
                 }
             )
 
-        # Операция char (Этап 2)
+        with self.assertRaises(SpecError):
+            self._write_json_and_parse(
+                {"sections": [self._section({"self_ref": {"op": "char", "name": "self_ref"}})]}
+            )
+
+    def test_cycle_through_ratio_operand_is_rejected(self) -> None:
         with self.assertRaises(SpecError):
             self._write_json_and_parse(
                 {
                     "sections": [
+                        self._section(
+                            {
+                                "a": {
+                                    "op": "ratio",
+                                    "num": {"char": "b"},
+                                    "den": {"char": "b"},
+                                },
+                                "b": {"op": "char", "name": "a"},
+                            }
+                        )
+                    ]
+                }
+            )
+
+    def test_string_report_field_is_rejected_in_where(self) -> None:
+        for field_name in ("place", "week", "root_place", "root_week"):
+            with self.subTest(field=field_name):
+                with self.assertRaises(SpecError):
+                    self._write_json_and_parse(
                         {
-                            "name": "s1",
-                            "group_by": "place",
-                            "where": None,
-                            "characteristics": {
-                                "c": {"op": "count"},
-                                "alias": {"op": "char", "name": "c"},
-                            },
+                            "sections": [
+                                self._section(
+                                    {"c": {"op": "count"}},
+                                    where={"field": field_name, "gt": 1},
+                                )
+                            ]
                         }
+                    )
+
+    def test_string_report_field_is_rejected_in_aggregation(self) -> None:
+        for op in ("sum", "p90", "max"):
+            with self.subTest(op=op):
+                with self.assertRaises(SpecError):
+                    self._write_json_and_parse(
+                        {
+                            "sections": [
+                                self._section({"c": {"op": op, "of": {"report": "week"}}})
+                            ]
+                        }
+                    )
+
+    def test_numeric_report_fields_are_allowed_in_num_and_den(self) -> None:
+        spec = self._write_json_and_parse(
+            {
+                "sections": [
+                    self._section(
+                        {
+                            "r": {
+                                "op": "ratio",
+                                "num": {"report": "share"},
+                                "den": {"report": "executor"},
+                            }
+                        }
+                    )
+                ]
+            }
+        )
+        self.assertIsNotNone(spec.sections[0].characteristics["r"].num)
+
+    def test_unknown_report_field_is_rejected(self) -> None:
+        with self.assertRaises(SpecError):
+            self._write_json_and_parse(
+                {"sections": [self._section({"c": {"op": "sum", "of": {"report": "nope"}}})]}
+            )
+
+    def test_unknown_group_by_is_rejected(self) -> None:
+        with self.assertRaises(SpecError):
+            self._write_json_and_parse(
+                {"sections": [self._section({"c": {"op": "count"}}, group_by="tool")]}
+            )
+
+    def test_extra_keys_in_char_expression_are_rejected(self) -> None:
+        with self.assertRaises(SpecError):
+            self._write_json_and_parse(
+                {
+                    "sections": [
+                        self._section(
+                            {
+                                "a": {"op": "count"},
+                                "b": {"op": "char", "name": "a", "of": {"report": "total"}},
+                            }
+                        )
+                    ]
+                }
+            )
+
+    def test_ratio_operand_requires_exactly_one_key(self) -> None:
+        with self.assertRaises(SpecError):
+            self._write_json_and_parse(
+                {
+                    "sections": [
+                        self._section(
+                            {
+                                "a": {"op": "count"},
+                                "r": {
+                                    "op": "ratio",
+                                    "num": {"report": "total", "char": "a"},
+                                    "den": {"report": "count"},
+                                },
+                            }
+                        )
+                    ]
+                }
+            )
+
+        with self.assertRaises(SpecError):
+            self._write_json_and_parse(
+                {
+                    "sections": [
+                        self._section(
+                            {
+                                "a": {"op": "count"},
+                                "r": {"op": "ratio", "num": {}, "den": {"char": "a"}},
+                            }
+                        )
                     ]
                 }
             )

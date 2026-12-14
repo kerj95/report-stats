@@ -3,33 +3,23 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_HALF_UP, localcontext
+from decimal import Decimal
 
 from report_stats.models import (
     CharacteristicExpr,
+    Operand,
     ReportRecord,
     SectionSpec,
     Spec,
 )
+from report_stats.numeric import (
+    divide,
+    format_value,
+    sum_numeric,
+)
+from report_stats.spec_parser import characteristic_order
 
-SIX_PLACES = Decimal("0.000001")
-
-
-def _format_int(value: int) -> str:
-    """Форматирует int без системного лимита на длину десятичного представления."""
-    if value == 0:
-        return "0"
-    sign = "-" if value < 0 else ""
-    remaining = abs(value)
-    chunks: list[int] = []
-    while remaining:
-        remaining, chunk = divmod(remaining, 1_000_000_000)
-        chunks.append(chunk)
-    return sign + str(chunks[-1]) + "".join(f"{chunk:09d}" for chunk in reversed(chunks[:-1]))
-
-
-def _format_integer(value: int) -> str:
-    return _format_int(value)
+NumericValue = int | Decimal
 
 
 @dataclass(frozen=True)
@@ -48,93 +38,108 @@ class EvaluatedSection:
     rows: list[GroupRow]
 
 
-def _format_decimal_6(value: Decimal) -> str:
-    """Округляет Decimal до 6 знаков после точки методом ROUND_HALF_UP."""
-    with localcontext() as context:
-        context.prec = max(28, len(value.as_tuple().digits) + max(0, value.adjusted()) + 8)
-        return str(value.quantize(SIX_PLACES, rounding=ROUND_HALF_UP))
+def _numeric_values(reports: list[ReportRecord], field_name: str) -> list[NumericValue]:
+    """Собирает числовые значения величины отчёта, пропуская неопределённые ('-')."""
+    values: list[NumericValue] = []
+    for report in reports:
+        value = getattr(report, field_name, None)
+        if type(value) is bool:
+            continue
+        if isinstance(value, (int, Decimal)):
+            values.append(value)
+    return values
 
 
-def _format_number(value: int | Decimal) -> str:
-    if type(value) is int:
-        return _format_integer(value)
-    assert isinstance(value, Decimal)
-    return _format_decimal_6(value)
+def _operand_sum(
+    operand: Operand | None,
+    reports: list[ReportRecord],
+    computed: dict[str, NumericValue | None],
+) -> NumericValue | None:
+    """
+    Считает операнд ratio: сумму величины отчёта по группе либо значение
+    характеристики раздела. None означает неопределённую величину ('-').
+    """
+    assert operand is not None
+    if operand.char is not None:
+        return computed.get(operand.char)
+
+    assert operand.report is not None
+    values = _numeric_values(reports, operand.report)
+    if not values:
+        return 0
+    return sum_numeric(values)
 
 
-def _get_numeric_field(report: ReportRecord, field_name: str) -> int | Decimal | None:
-    """Извлекает значение поля из отчёта для фильтрации и агрегации."""
-    val = getattr(report, field_name, None)
-    if isinstance(val, (int, Decimal)) and type(val) is not bool:
-        return val
-    return None
-
-
-def _eval_characteristic(
+def _eval_expression(
     expr: CharacteristicExpr,
     reports: list[ReportRecord],
-) -> str:
-    """Вычисляет одно выражение характеристики для непустой группы отчётов."""
+    computed: dict[str, NumericValue | None],
+) -> NumericValue | None:
+    """
+    Вычисляет одно выражение характеристики для непустой группы отчётов.
+    Возвращает точное значение (int/Decimal) или None для неопределённой величины;
+    округление до 6 знаков выполняется только при печати.
+    """
     if expr.op == "count":
-        return str(len(reports))
+        return len(reports)
+
+    if expr.op == "char":
+        assert expr.name is not None
+        return computed.get(expr.name)
 
     if expr.op in ("sum", "p90", "max"):
         assert expr.of is not None and expr.of.report is not None
-        field_name = expr.of.report
-        vals = [
-            v
-            for r in reports
-            if (v := _get_numeric_field(r, field_name)) is not None
-        ]
-        if not vals:
-            return "-"
+        values = _numeric_values(reports, expr.of.report)
+        if not values:
+            return None
 
         if expr.op == "sum":
-            result = sum(vals)
-            return _format_integer(result) if type(result) is int else str(result)
+            return sum_numeric(values)
 
         if expr.op == "max":
-            result = max(vals)
-            return _format_integer(result) if type(result) is int else str(result)
+            return max(values)
 
         # p90: ceil(0.9 * N)-й по возрастанию элемент (индекс ceil(0.9 * N) - 1)
-        sorted_vals = sorted(vals)
-        idx = math.ceil(0.9 * len(sorted_vals)) - 1
-        chosen = sorted_vals[idx]
-        return _format_number(chosen)
+        ordered = sorted(values)
+        index = math.ceil(0.9 * len(ordered)) - 1
+        return ordered[index]
 
     if expr.op == "ratio":
-        assert expr.num is not None and expr.num.report is not None
-        assert expr.den is not None and expr.den.report is not None
-        num_field = expr.num.report
-        den_field = expr.den.report
-
-        num_vals = [
-            v
-            for r in reports
-            if (v := _get_numeric_field(r, num_field)) is not None
-        ]
-        den_vals = [
-            v
-            for r in reports
-            if (v := _get_numeric_field(r, den_field)) is not None
-        ]
-
-        sum_num = sum(num_vals)
-        sum_den = sum(den_vals)
-
-        if sum_den == 0:
-            return "-"
-        assert type(sum_num) is int and type(sum_den) is int
-        with localcontext() as context:
-            context.prec = max(
-                28,
-                len(_format_int(abs(sum_num))),
-                len(_format_int(abs(sum_den))),
-            ) + 16
-            return _format_decimal_6(Decimal(sum_num) / Decimal(sum_den))
+        numerator = _operand_sum(expr.num, reports, computed)
+        denominator = _operand_sum(expr.den, reports, computed)
+        if numerator is None or denominator is None:
+            return None
+        return divide(numerator, denominator)
 
     raise ValueError(f"Неподдерживаемая операция: {expr.op}")
+
+
+def _evaluate_characteristics(
+    section: SectionSpec,
+    reports: list[ReportRecord],
+) -> list[str]:
+    """
+    Вычисляет характеристики группы в топологическом порядке зависимостей,
+    а возвращает их значения в порядке перечисления в спецификации.
+    """
+    computed: dict[str, NumericValue | None] = {}
+    for name in characteristic_order(section.characteristics):
+        computed[name] = _eval_expression(section.characteristics[name], reports, computed)
+    return [format_value(computed[name]) for name in section.characteristics]
+
+
+def _matches_where(
+    report: ReportRecord,
+    where_field: str | None,
+    threshold: Decimal | None,
+) -> bool:
+    """Проверяет условие where: строго больше порога; неопределённое значение не проходит."""
+    if where_field is None or threshold is None:
+        return True
+    value = getattr(report, where_field, None)
+    if type(value) is bool or not isinstance(value, (int, Decimal)):
+        return False
+    return Decimal(value) > threshold
 
 
 def evaluate_section(
@@ -146,33 +151,24 @@ def evaluate_section(
     и вычисляет все характеристики в порядке их объявления.
     Возвращает None, если после фильтрации не осталось ни одного отчёта.
     """
-    if section.where is not None:
-        filtered: list[ReportRecord] = []
-        threshold = Decimal(str(section.where.gt))
-        for rep in valid_reports:
-            val = _get_numeric_field(rep, section.where.field)
-            if val is not None and Decimal(val) > threshold:
-                filtered.append(rep)
-    else:
-        filtered = list(valid_reports)
-
+    where_field = section.where.field if section.where is not None else None
+    threshold = (
+        Decimal(str(section.where.gt)) if section.where is not None else None
+    )
+    filtered = [
+        report for report in valid_reports if _matches_where(report, where_field, threshold)
+    ]
     if not filtered:
         return None
 
     groups: dict[str | int, list[ReportRecord]] = defaultdict(list)
-    for rep in filtered:
-        group_key = getattr(rep, section.group_by)
-        groups[group_key].append(rep)
+    for report in filtered:
+        groups[getattr(report, section.group_by)].append(report)
 
     rows: list[GroupRow] = []
-    # Ключи сортируются по возрастанию (int для executor, str для place)
+    # Ключи сортируются по возрастанию (int для executor, str для остальных признаков)
     for key in sorted(groups.keys()):  # type: ignore[type-var]
-        group_reports = groups[key]
-        values = [
-            _eval_characteristic(expr, group_reports)
-            for expr in section.characteristics.values()
-        ]
-        rows.append(GroupRow(key=key, values=values))
+        rows.append(GroupRow(key=key, values=_evaluate_characteristics(section, groups[key])))
 
     return EvaluatedSection(name=section.name, rows=rows)
 
